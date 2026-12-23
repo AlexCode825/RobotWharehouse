@@ -63,10 +63,10 @@ struct GridPosition
 {
 	/**	row index
 	 */
-	unsigned int row;
+	int row;
 	/** column index
 	 */
-	unsigned int col;
+	int col;
 
 };
 

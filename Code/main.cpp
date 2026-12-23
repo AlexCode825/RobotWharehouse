@@ -8,24 +8,26 @@
  |	Current GUI:															|
  |		- 'ESC' --> exit the application									|
  |		- ',' --> slows down the simulation									|
- |		- '.' --> apeeds up  he simulation									|
+ |		- '.' --> speeds up the simulation									|
  |																			|
  |	Created by Jean-Yves Hervé on 2018-12-05 (C version)					|
- |	Revised 2026-12-04	
- |	
- | Modified by Alejandro Lacosta and Bitanya Hailu on december 2026
- |
+ |	Revised 2026-12-04														|
+ |	Modified by Alejandro Lacosta and Bitanya Hailu, December 2026			|
  |																			|
- |	This is public domain code.  By all means appropriate it and change 	|
- |	is to your heart's content.												|
+ |	This is public domain code.  By all means appropriate it and change		|
+ |	it to your heart's content.												|
  +-------------------------------------------------------------------------*/
 
 #include <iostream>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <random>
 #include <vector>
 #include <map>
+#include <thread>
+#include <mutex>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 //
@@ -47,8 +49,9 @@ void displayStatePane(void);
 void printHorizontalBorder(ostringstream& outStream);
 string printGrid(void);
 void initializeApplication(void);
-void cleanupAndQuit();
-void generatePartitions();
+void cleanupAndQuit(void);
+void generatePartitions(void);
+void robotFunc(int id);
 
 #if 0
 //=================================================================
@@ -58,7 +61,7 @@ void generatePartitions();
 #endif
 
 //	Don't touch
-extern int	gMainWindow, gSubwindow[2];
+extern int gMainWindow, gSubwindow[2];
 
 //-------------------------------------
 //	Don't rename any of these variables
@@ -74,9 +77,8 @@ int numLiveThreads = 0;		//	the number of live robot threads
 //	robot sleep time between moves (in microseconds)
 int robotSleepTime = 100000;
 
-//	An array of C-string where you can store things you want displayed
-//	in the state pane to display (for debugging purposes?)
-//	Dont change the dimensions as this may break the front end
+//	An array of C-strings to display in the state pane (for debugging)
+//	Don't change the dimensions as this may break the front end
 const int MAX_NUM_MESSAGES = 8;
 const int MAX_LENGTH_MESSAGE = 32;
 char** message;
@@ -84,47 +86,26 @@ char** message;
 //	Only absolutely needed if you tackle the partition EC
 SquareType** grid;
 
-//-----------------------------
-//	CHANGE THIS
-//-----------------------------
-//	Here I hard-code myself some data for robots and doors.  Obviously this code
-//	must go away.  I just want to show you how information gets displayed.  
-//	Obviously, you will need to allocate yourself some dynamic data structure to store 
-//	that information once you know the dimensions of the grid, number of boxes/robots and
-//	doors.  
-//	Note that, even if you use the GUI version, it doesn't impose you a storage format at
-//	all, since the drawing function draw a single robot/box/door at a time, and take that
-//	object's parameters as individual argumenta.
-//	So, feel free to go vectors all the way if you like it better than int**
-//	Just don't feel free to declare oversized arrays, in the style of
-//	int robotLoc[1000][2];
-//	I can guarantee you that this kind of stuff will get penalized harshly (if might have
-//	been convenient, borderline cute, in CSC211, but by now it's absolutely embarrassing)
-//
-//	Also:  Please note that because this is a grid-based problem, I never think of x and y but
-//			row and column (well, the "I" dealing with the planning problem.  The "I" doing
-//			the dirty work underneath has to translate all of that row and column data into
-//			x and y pixel coordinates for OpenGL for rendering
-//		   So,... In all of these arrays of 2 int values, the first value (index 0)
-//			is a row coordinate and the second value (index 1) is a column coordinate.
-int doorAssign[] = {1, 0, 0, 2, 1, 3};	//	door id assigned to each robot-box pair
-int robotLoc[][2] = {{12, 8}, {6, 9}, {3, 14}, {11, 15}, {14, 1}, {8, 13}};
-int boxLoc[][2] = {{6, 7}, {4, 12}, {13, 13}, {8, 12}, {7, 14}, {11, 9}};
-int doorLoc[][2] = {{3, 3}, {8, 11}, {7, 10}, {12, 6}};
+//	Dynamic storage for robots, boxes, doors.
+//	Using GridPosition (has .row and .col) and vector<int> for door assignments.
+//	Feel free to go vectors all the way -- just don't declare oversized arrays.
+vector<int> doorAssign;
+vector<GridPosition> robotLoc;
+vector<GridPosition> boxLoc;
+vector<GridPosition> doorLoc;
 
-//	The above hard-coded intialization should be replaced by random generation in
-//	initializeApplication().
-//	Of course, this means that you need to modify the type of the above variables
-//int** robotLoc;
-//int** boxLoc;
-//int** doorAssign;
-//int** doorLoc;
-//
-//	Or with a bit of retooling
-//vector<int> doorAssign;
-//vector<GridPosition> robotLoc;
-//vector<GridPosition> boxLoc;
-//vector<GridPosition> doorLoc;
+//	These C-array pointers mirror the vectors above so gl_frontEnd can draw them.
+int (*robotLocArr)[2] = nullptr;
+int (*boxLocArr)[2]   = nullptr;
+int* doorAssignArr    = nullptr;
+int (*doorLocArr)[2]  = nullptr;
+
+//	Output file synchronization (V1: only the output file needs a mutex)
+mutex fileMutex;
+ofstream outFile;
+
+//	Robot threads
+vector<thread> robotThreads;
 
 //	For extra credit section
 random_device randDev;
@@ -137,25 +118,235 @@ bernoulli_distribution headsOrTails(1.0);
 #if 0
 //=================================================================
 #pragma mark -
-#pragma mark Function implementations
+#pragma mark Helper: collision-free random placement
 //=================================================================
 #endif
 
-//------------------------------------------------------------------------
+//	Returns true if (row, col) is free from all doors, boxes, and robots.
+//	avoidEdge = true means boxes cannot be placed on the grid border.
+static bool isFree(int row, int col, bool avoidEdge)
+{
+	if (avoidEdge && (row == 0 || row == numRows-1 || col == 0 || col == numCols-1))
+		return false;
+	for (auto& d : doorLoc)
+		if (d.row == row && d.col == col) return false;
+	for (auto& b : boxLoc)
+		if (b.row == row && b.col == col) return false;
+	for (auto& r : robotLoc)
+		if (r.row == row && r.col == col) return false;
+	return true;
+}
+
+#if 0
+//=================================================================
+#pragma mark -
+#pragma mark Path planning helpers
+//=================================================================
+#endif
+
+//	To push a box in direction dir, the robot must stand on the opposite side.
+//	push E --> robot at (boxRow, boxCol-1)
+//	push W --> robot at (boxRow, boxCol+1)
+//	push N --> robot at (boxRow+1, boxCol)
+//	push S --> robot at (boxRow-1, boxCol)
+static pair<int,int> pushSideOffset(Direction dir)
+{
+	switch (dir)
+	{
+		case EAST:  return { 0, -1};
+		case WEST:  return { 0, +1};
+		case NORTH: return {+1,  0};
+		case SOUTH: return {-1,  0};
+		default:    return { 0,  0};
+	}
+}
+
+//	How the box moves when pushed in direction dir
+static pair<int,int> pushDelta(Direction dir)
+{
+	switch (dir)
+	{
+		case EAST:  return { 0, +1};
+		case WEST:  return { 0, -1};
+		case NORTH: return {-1,  0};
+		case SOUTH: return {+1,  0};
+		default:    return { 0,  0};
+	}
+}
+
+static string dirStr(Direction d)
+{
+	switch (d)
+	{
+		case NORTH: return "N";
+		case SOUTH: return "S";
+		case EAST:  return "E";
+		case WEST:  return "W";
+		default:    return "?";
+	}
+}
+
+#if 0
+//=================================================================
+#pragma mark -
+#pragma mark Robot thread function
+//=================================================================
+#endif
+
+//	Each robot runs this function in its own thread.
+//	V1: robots plan their path ignoring other robots and boxes (no grid locking).
+//	The only mutex used in V1 is fileMutex to protect writes to the output file.
+void robotFunc(int id)
+{
+	//	--------------------------------------------------------------
+	//	1.  Build the command list (path planning)
+	//	--------------------------------------------------------------
+	//	Strategy: first align box column with door column (E/W pushes),
+	//	then align box row with door row (N/S pushes).
+
+	vector<pair<string,string>> commands;	//	{ "robot N", "move E" } etc.
+
+	int boxRow = boxLoc[id].row;
+	int boxCol = boxLoc[id].col;
+	int robRow = robotLoc[id].row;
+	int robCol = robotLoc[id].col;
+	int dRow   = doorLoc[doorAssign[id]].row;
+	int dCol   = doorLoc[doorAssign[id]].col;
+
+	//	Build sequence of push directions
+	vector<Direction> pushSeq;
+
+	//	Horizontal alignment first
+	int dColDiff = dCol - boxCol;
+	Direction horizDir = (dColDiff > 0) ? EAST : WEST;
+	for (int k = 0; k < abs(dColDiff); ++k)
+		pushSeq.push_back(horizDir);
+
+	//	Vertical alignment second
+	int dRowDiff = dRow - boxRow;
+	Direction vertDir = (dRowDiff > 0) ? SOUTH : NORTH;
+	for (int k = 0; k < abs(dRowDiff); ++k)
+		pushSeq.push_back(vertDir);
+
+	//	For each push, move robot to the correct side, then push.
+	for (Direction pushDir : pushSeq)
+	{
+		auto [dr, dc] = pushSideOffset(pushDir);
+		int targetRobRow = boxRow + dr;
+		int targetRobCol = boxCol + dc;
+
+		//	Move robot to target side: rows first, then columns
+		int rDiff = targetRobRow - robRow;
+		int cDiff = targetRobCol - robCol;
+
+		Direction rowDir = (rDiff > 0) ? SOUTH : NORTH;
+		Direction colDir = (cDiff > 0) ? EAST  : WEST;
+
+		for (int k = 0; k < abs(rDiff); ++k)
+			commands.push_back({"robot " + to_string(id), "move " + dirStr(rowDir)});
+		for (int k = 0; k < abs(cDiff); ++k)
+			commands.push_back({"robot " + to_string(id), "move " + dirStr(colDir)});
+
+		robRow = targetRobRow;
+		robCol = targetRobCol;
+
+		//	Push the box
+		commands.push_back({"robot " + to_string(id), "push " + dirStr(pushDir)});
+
+		//	After push, robot and box both advance one square
+		auto [br, bc] = pushDelta(pushDir);
+		boxRow += br;  boxCol += bc;
+		robRow += br;  robCol += bc;
+	}
+
+	commands.push_back({"robot " + to_string(id), "end"});
+
+	//	--------------------------------------------------------------
+	//	2.  Execute the commands
+	//	--------------------------------------------------------------
+	int curRobRow = robotLoc[id].row;
+	int curRobCol = robotLoc[id].col;
+	int curBoxRow = boxLoc[id].row;
+	int curBoxCol = boxLoc[id].col;
+
+	for (auto& [prefix, cmd] : commands)
+	{
+		this_thread::sleep_for(chrono::microseconds(robotSleepTime));
+
+		bool isMove = (cmd.substr(0, 4) == "move");
+		bool isPush = (cmd.substr(0, 4) == "push");
+		bool isEnd  = (cmd == "end");
+
+		if (isMove)
+		{
+			char dirC = cmd.back();
+			Direction dir = (dirC=='N') ? NORTH : (dirC=='S') ? SOUTH :
+			                (dirC=='E') ? EAST  : WEST;
+			auto [dr, dc] = pushDelta(dir);
+			curRobRow += dr;  curRobCol += dc;
+
+			//	Update shared location arrays for the renderer
+			robotLocArr[id][0] = curRobRow;
+			robotLocArr[id][1] = curRobCol;
+		}
+		else if (isPush)
+		{
+			char dirC = cmd.back();
+			Direction dir = (dirC=='N') ? NORTH : (dirC=='S') ? SOUTH :
+			                (dirC=='E') ? EAST  : WEST;
+			auto [dr, dc] = pushDelta(dir);
+			curRobRow += dr;  curRobCol += dc;
+			curBoxRow += dr;  curBoxCol += dc;
+
+			//	Update shared location arrays for the renderer
+			robotLocArr[id][0] = curRobRow;
+			robotLocArr[id][1] = curRobCol;
+			boxLocArr[id][0]   = curBoxRow;
+			boxLocArr[id][1]   = curBoxCol;
+		}
+
+		//	Write to output file -- protected by fileMutex (V1 requirement)
+		{
+			lock_guard<mutex> lk(fileMutex);
+			outFile << prefix << " " << cmd << "\n";
+		}
+
+		if (isEnd) break;
+	}
+
+	//	This robot thread is done
+	--numLiveThreads;
+}
+
+#if 0
+//=================================================================
+#pragma mark -
+#pragma mark Main
+//=================================================================
+#endif
+
 //	You shouldn't have to change much in the main function besides
-//	the initialization of numRows, numCos, numDoors, numBoxes.
-//------------------------------------------------------------------------
+//	the initialization of numRows, numCols, numDoors, numBoxes.
 int main(int argc, char** argv)
 {
-	//	We know that the arguments  of the program  are going
-	//	to be the width (number of columns) and height (number of rows) of the
-	//	grid, the number of boxes (and robots), and the number of doors.
-	//	You are going to have to extract these.  For the time being,
-	//	I hard code-some values
-	numRows = 16;
-	numCols = 20;
-	numDoors = sizeof(doorLoc)/sizeof(doorLoc[0]);
-	numBoxes = sizeof(boxLoc)/sizeof(boxLoc[0]);
+	//	We know the arguments are: numCols numRows numBoxes numDoors
+	if (argc != 5)
+	{
+		cerr << "Usage: " << argv[0] << " <numCols> <numRows> <numBoxes> <numDoors>\n";
+		cerr << "numDoors must be 1-3\n";
+		exit(1);
+	}
+
+	numCols  = atoi(argv[1]);
+	numRows  = atoi(argv[2]);
+	numBoxes = atoi(argv[3]);
+	numDoors = atoi(argv[4]);
+
+	if (numRows < 5 || numCols < 5 || numBoxes < 1 || numDoors < 1 || numDoors > 3)
+	{
+		cerr << "Invalid arguments. numRows/numCols >= 5, numBoxes >= 1, numDoors in 1-3\n";
+		exit(1);
+	}
 
 	//	Even though we extracted the relevant information from the argument
 	//	list, I still need to pass argc and argv to the front-end init
@@ -168,31 +359,39 @@ int main(int argc, char** argv)
 
 	string outStr = printGrid();
 	cout << outStr << endl;
-	
-	//	Now we enter the main loop of the program and to a large extend
-	//	"lose control" over its execution.  The callback functions that 
-	//	we set up earlier will be called when the corresponding event
-	//	occurs
+
+	//	Now we enter the main loop of the program and to a large extent
+	//	"lose control" over its execution.  The callback functions that
+	//	we set up earlier will be called when the corresponding event occurs.
 	glutMainLoop();
-	
+
 	cleanupAndQuit();
-		
+
 	//	This will probably never be executed (the exit point will be in one of the
-	//	call back functions).
+	//	callback functions).
 	return 0;
 }
 
-void cleanupAndQuit()
+void cleanupAndQuit(void)
 {
-//	//	Free allocated resource before leaving (not absolutely needed, but
-//	//	just nicer.  Also, if you crash there, you know something is wrong
-//	//	in your code.
-	for (int i=0; i< numRows; i++)
-		delete []grid[i];
-	delete []grid;
-	for (int k=0; k<MAX_NUM_MESSAGES; k++)
-		delete []message[k];
-	delete []message;
+	//	Free allocated resources before leaving (not absolutely needed, but
+	//	just nicer.  Also, if you crash there, you know something is wrong
+	//	in your code.
+	if (outFile.is_open())
+		outFile.close();
+
+	for (int i = 0; i < numRows; i++)
+		delete[] grid[i];
+	delete[] grid;
+
+	for (int k = 0; k < MAX_NUM_MESSAGES; k++)
+		delete[] message[k];
+	delete[] message;
+
+	delete[] robotLocArr;
+	delete[] boxLocArr;
+	delete[] doorAssignArr;
+	delete[] doorLocArr;
 
 	exit(0);
 }
@@ -201,110 +400,234 @@ void initializeApplication(void)
 {
 	//	Allocate the grid
 	grid = new SquareType*[numRows];
-	for (int i=0; i<numRows; i++)
-		grid[i] = new SquareType [numCols];
-	
-	message = new char*[MAX_NUM_MESSAGES];
-	for (int k=0; k<MAX_NUM_MESSAGES; k++)
-		message[k] = new char[MAX_LENGTH_MESSAGE+1];
-		
-	//---------------------------------------------------------------
-	//	This is the place where you should initialize the location
-	//	of the doors, boxes, and robots, and create threads (not
-	//	necessarily in that order).
-	//---------------------------------------------------------------
-	//	For extra credit
-	//generatePartitions();
-	
-}
-
-//multithreaded robots
-void robotFunc(/* list of arguments */)
-{
-	bool isAlive = true;
-	
-	//	do planning (generate list of robot commands (move/push)
-	
-	
-	while (isAlive)
+	for (int i = 0; i < numRows; i++)
 	{
-		//	execute one move
-
-//		usleep(ROBOT_SLEEP_TIME);
-//
-//		isAlive = there are still commands in list of commands
+		grid[i] = new SquareType[numCols];
+		for (int j = 0; j < numCols; j++)
+			grid[i][j] = SquareType::FREE_SQUARE;
 	}
-	
-	return;
+
+	message = new char*[MAX_NUM_MESSAGES];
+	for (int k = 0; k < MAX_NUM_MESSAGES; k++)
+		message[k] = new char[MAX_LENGTH_MESSAGE + 1];
+
+	//---------------------------------------------------------------
+	//	Initialize the location of doors, boxes, and robots randomly.
+	//	Then create robot threads.
+	//---------------------------------------------------------------
+	uniform_int_distribution<int> rowDist(0, numRows - 1);
+	uniform_int_distribution<int> colDist(0, numCols - 1);
+
+	//	Place doors (anywhere on the grid)
+	doorLoc.reserve(numDoors);
+	for (int k = 0; k < numDoors; k++)
+	{
+		int r, c;
+		do {
+			r = rowDist(engine);
+			c = colDist(engine);
+		} while (!isFree(r, c, false));
+		doorLoc.push_back({r, c});
+		grid[r][c] = SquareType::DOOR;
+	}
+
+	//	Place boxes (not on the grid edge, not on doors)
+	boxLoc.reserve(numBoxes);
+	for (int k = 0; k < numBoxes; k++)
+	{
+		int r, c;
+		do {
+			r = rowDist(engine);
+			c = colDist(engine);
+		} while (!isFree(r, c, true));
+		boxLoc.push_back({r, c});
+		grid[r][c] = SquareType::BOX;
+	}
+
+	//	Place robots (not on doors, boxes, or other robots)
+	robotLoc.reserve(numBoxes);
+	for (int k = 0; k < numBoxes; k++)
+	{
+		int r, c;
+		do {
+			r = rowDist(engine);
+			c = colDist(engine);
+		} while (!isFree(r, c, false));
+		robotLoc.push_back({r, c});
+		grid[r][c] = SquareType::ROBOT;
+	}
+
+	//	Randomly assign each robot-box pair to a door
+	uniform_int_distribution<int> doorDist(0, numDoors - 1);
+	doorAssign.reserve(numBoxes);
+	for (int k = 0; k < numBoxes; k++)
+		doorAssign.push_back(doorDist(engine));
+
+	//	Build C-array views so gl_frontEnd.cpp can draw robots, boxes, and doors
+	robotLocArr   = new int[numBoxes][2];
+	boxLocArr     = new int[numBoxes][2];
+	doorAssignArr = new int[numBoxes];
+	doorLocArr    = new int[numDoors][2];
+
+	for (int k = 0; k < numBoxes; k++)
+	{
+		robotLocArr[k][0]  = robotLoc[k].row;
+		robotLocArr[k][1]  = robotLoc[k].col;
+		boxLocArr[k][0]    = boxLoc[k].row;
+		boxLocArr[k][1]    = boxLoc[k].col;
+		doorAssignArr[k]   = doorAssign[k];
+	}
+	for (int k = 0; k < numDoors; k++)
+	{
+		doorLocArr[k][0] = doorLoc[k].row;
+		doorLocArr[k][1] = doorLoc[k].col;
+	}
+
+	//	Open output file and write header
+	outFile.open("robotSimulOut.txt");
+	outFile << numCols << " " << numRows << " " << numBoxes << " " << numDoors << "\n\n";
+	for (int k = 0; k < numDoors; k++)
+		outFile << "door " << k << ": " << doorLoc[k].row << " " << doorLoc[k].col << "\n";
+	outFile << "\n";
+	for (int k = 0; k < numBoxes; k++)
+		outFile << "box " << k << ": " << boxLoc[k].row << " " << boxLoc[k].col << "\n";
+	outFile << "\n";
+	for (int k = 0; k < numBoxes; k++)
+		outFile << "robot " << k << ": " << robotLoc[k].row << " " << robotLoc[k].col
+		        << " door " << doorAssign[k] << "\n";
+	outFile << "\n";
+
+	//	Launch one thread per robot and detach them all.
+	//	We detach because we cannot join inside glutMainLoop (it would freeze the GUI).
+	numLiveThreads = numBoxes;
+	robotThreads.reserve(numBoxes);
+	for (int k = 0; k < numBoxes; k++)
+		robotThreads.emplace_back(robotFunc, k);
+	for (auto& t : robotThreads)
+		t.detach();
+
+	//	For extra credit: generatePartitions();
 }
 
 #if 0
 //=================================================================
 #pragma mark -
-#pragma mark You probably don't need to look/edit below
+#pragma mark Display callbacks
 //=================================================================
 #endif
 
+void displayGridPane(void)
+{
+	//	This is OpenGL/glut magic.  Do not touch
+	glutSetWindow(gSubwindow[0]);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+	glTranslatef(0.f, GRID_PANE_WIDTH, 0.f);
+	glScalef(1.f, -1.f, 1.f);
 
-//	Rather that writing a function that prints out only to the terminal
-//	and then
-//		a. restricts me to a terminal-bound app;
-//		b. forces me to duplicate the code if I also want to output
-//			my grid to a file,
-//	I have two options for a "does it all" function:
-//		1. Use the stream class inheritance structure (the terminal is
-//			an iostream, an output file is an ofstream, etc.)
-//		2. Produce an output file and let the caller decide what they
-//			want to do with it.
-//	I said that I didn't want this course to do too much OOP (and, to be honest,
-//	I have never looked seriously at the "stream" class hierarchy), so we will
-//	go for the second solution.
+	for (int i = 0; i < numBoxes; i++)
+	{
+		drawRobotAndBox(i,
+		                robotLocArr[i][0], robotLocArr[i][1],
+		                boxLocArr[i][0],   boxLocArr[i][1],
+		                doorAssignArr[i]);
+	}
+	for (int i = 0; i < numDoors; i++)
+	{
+		drawDoor(i, doorLocArr[i][0], doorLocArr[i][1]);
+	}
+
+	//	This call does nothing important. It only draws lines.
+	//	There is nothing to synchronize here.
+	drawGrid();
+
+	//	Enable this if you do the EC
+	//drawPartitions();
+
+	//	This is OpenGL/glut magic.  Do not touch
+	glutSwapBuffers();
+	glutSetWindow(gMainWindow);
+}
+
+void displayStatePane(void)
+{
+	//	This is OpenGL/glut magic.  Do not touch
+	glutSetWindow(gSubwindow[1]);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glMatrixMode(GL_MODELVIEW);
+	glLoadIdentity();
+
+	//	Here I hard-code a few messages that I want to see displayed
+	//	in my state pane.  The number of live robot threads will
+	//	always get displayed.  No need to pass a message about it.
+	int numMessages = 3;
+	snprintf(message[0], MAX_LENGTH_MESSAGE, "Boxes:  %d", numBoxes);
+	snprintf(message[1], MAX_LENGTH_MESSAGE, "Doors:  %d", numDoors);
+	snprintf(message[2], MAX_LENGTH_MESSAGE, "Grid:   %dx%d", numCols, numRows);
+
+	//	This is the call that makes OpenGL render information
+	//	about the state of the simulation.
+	//	You *must* synchronize this call in V2/V3.
+	drawState(numMessages, message);
+
+	//	This is OpenGL/glut magic.  Do not touch
+	glutSwapBuffers();
+	glutSetWindow(gMainWindow);
+}
+
+#if 0
+//=================================================================
+#pragma mark -
+#pragma mark You probably do not need to look or edit below
+//=================================================================
+#endif
+
+//	Rather than writing a function that prints out only to the terminal,
+//	we produce a string and let the caller decide what to do with it.
 string printGrid(void)
 {
 	//	some ugly hard-coded stuff
-	static string doorStr[] = {"D0", "D1", "D2", "D3", "DD4", "D5", "D6", "D7", "D8", "D9"};
+	static string doorStr[]  = {"D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9"};
 	static string robotStr[] = {"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"};
-	static string boxStr[] = {"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"};
-	
+	static string boxStr[]   = {"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"};
+
 	if (numDoors > 10 || numBoxes > 10)
-	{
 		return "Grid printout only works for small numbers of doors and robots.\n";
-	}
 
 	//	I use sparse storage for my grid
-	map<int, map<int, string> > strGrid;
-	
-	//	addd doors
-	for (int k=0; k<numDoors; k++)
+	map<int, map<int, string>> strGrid;
+
+	//	Add doors
+	for (int k = 0; k < numDoors; k++)
+		strGrid[doorLoc[k].row][doorLoc[k].col] = doorStr[k];
+
+	//	Add boxes and robots
+	for (int k = 0; k < numBoxes; k++)
 	{
-		strGrid[doorLoc[k][0]][doorLoc[k][1]] = doorStr[k];
+		strGrid[boxLoc[k].row][boxLoc[k].col]     = boxStr[k];
+		strGrid[robotLoc[k].row][robotLoc[k].col]  = robotStr[k];
 	}
-	//	add boxes
-	for (int k=0; k<numBoxes; k++)
-	{
-		strGrid[boxLoc[k][0]][boxLoc[k][1]] = boxStr[k];
-		strGrid[robotLoc[k][0]][robotLoc[k][1]] = robotStr[k];
-	}
-	
+
 	ostringstream outStream;
 
-	//	print top border
+	//	Print top border
 	printHorizontalBorder(outStream);
-	
-	for (int i=0; i<numRows; i++)
+
+	for (int i = 0; i < numRows; i++)
 	{
 		outStream << "|";
-		for (int j=0; j<numCols; j++)
+		for (int j = 0; j < numCols; j++)
 		{
 			if (strGrid[i][j].length() > 0)
 				outStream << " " << strGrid[i][j];
-			else {
+			else
 				outStream << " . ";
-			}
 		}
 		outStream << "|" << endl;
 	}
-	//	print bottom border
+
+	//	Print bottom border
 	printHorizontalBorder(outStream);
 
 	strGrid.clear();
@@ -314,30 +637,27 @@ string printGrid(void)
 void printHorizontalBorder(ostringstream& outStream)
 {
 	outStream << "+--";
-	for (int j=1; j<numCols; j++)
-	{
+	for (int j = 1; j < numCols; j++)
 		outStream << "---";
-	}
 	outStream << "-+" << endl;
 }
 
-
 void generatePartitions(void)
 {
-	const unsigned int NUM_PARTS = (numCols+numRows)/4;
+	const unsigned int NUM_PARTS = (numCols + numRows) / 4;
 
-	//	I decide that a partition length  cannot be less than 3  and not more than
-	//	1/4 the grid dimension in its Direction
+	//	A partition length cannot be less than 3 and not more than
+	//	1/4 the grid dimension in its direction
 	const unsigned int MIN_PARTITION_LENGTH = 3;
 	const unsigned int MAX_HORIZ_PART_LENGTH = numCols / 4;
-	const unsigned int MAX_VERT_PART_LENGTH = numRows / 4;
+	const unsigned int MAX_VERT_PART_LENGTH  = numRows / 4;
 	const unsigned int MAX_NUM_TRIES = 20;
 	uniform_int_distribution<unsigned int> horizPartLengthDist(MIN_PARTITION_LENGTH, MAX_HORIZ_PART_LENGTH);
 	uniform_int_distribution<unsigned int> vertPartLengthDist(MIN_PARTITION_LENGTH, MAX_VERT_PART_LENGTH);
-	uniform_int_distribution<unsigned int> rowDist(1, numRows-2);
-	uniform_int_distribution<unsigned int> colDist(1, numCols-2);
+	uniform_int_distribution<unsigned int> rowDist(1, numRows - 2);
+	uniform_int_distribution<unsigned int> colDist(1, numCols - 2);
 
-	for (unsigned int w=0; w< NUM_PARTS; w++)
+	for (unsigned int w = 0; w < NUM_PARTS; w++)
 	{
 		//	Case of a vertical partition
 		if (headsOrTails(engine))
@@ -345,75 +665,72 @@ void generatePartitions(void)
 			bool goodPart = false;
 
 			//	I try a few times before giving up
-			for (unsigned int k=0; k<MAX_NUM_TRIES && !goodPart; k++)
+			for (unsigned int k = 0; k < MAX_NUM_TRIES && !goodPart; k++)
 			{
-				//	let's be hopeful
+				//	Let's be hopeful
 				goodPart = true;
 
-				//	select a column index
-				unsigned int col = colDist(engine);
+				//	Select a column index
+				unsigned int col    = colDist(engine);
 				unsigned int length = vertPartLengthDist(engine);
 
-				//	now a random start row
-				unsigned int startRow = 1 + rowDist(engine) % (numRows-length-1);
-				for (unsigned int row=startRow, i=0; i<length && goodPart; i++, row++)
+				//	Now a random start row
+				unsigned int startRow = 1 + rowDist(engine) % (numRows - length - 1);
+				for (unsigned int row = startRow, i = 0; i < length && goodPart; i++, row++)
 				{
 					if (grid[row][col] != SquareType::FREE_SQUARE)
 						goodPart = false;
 				}
 
-				//	if the partition is possible,
+				//	If the partition is possible, add it to the grid and to the partition list
 				if (goodPart)
 				{
-					//	add it to the grid and to the partition list
 					SlidingPartition part;
 					part.isVertical = true;
-					for (unsigned int row=startRow, i=0; i<length && goodPart; i++, row++)
+					for (unsigned int row = startRow, i = 0; i < length && goodPart; i++, row++)
 					{
 						grid[row][col] = SquareType::VERTICAL_PARTITION;
-						GridPosition pos = {row, col};
+						GridPosition pos = {(int)row, (int)col};
 						part.blockList.push_back(pos);
 					}
-
 					partitionList.push_back(part);
 				}
 			}
 		}
-		// case of a horizontal partition
+		//	Case of a horizontal partition
 		else
 		{
 			bool goodPart = false;
 
 			//	I try a few times before giving up
-			for (unsigned int k=0; k<MAX_NUM_TRIES && !goodPart; k++)
+			for (unsigned int k = 0; k < MAX_NUM_TRIES && !goodPart; k++)
 			{
-				//	let's be hopeful
+				//	Let's be hopeful
 				goodPart = true;
 
-				//	select a row index
-				unsigned int row = rowDist(engine);
-				unsigned int length = vertPartLengthDist(engine);
+				//	Select a row index
+				unsigned int row    = rowDist(engine);
+				unsigned int length = horizPartLengthDist(engine);
 
-				//	now a random start row
-				unsigned int startCol = 1 + colDist(engine) % (numCols-length-1);
-				for (unsigned int col=startCol, i=0; i<length && goodPart; i++, col++)
+				//	Now a random start column
+				unsigned int startCol = 1 + colDist(engine) % (numCols - length - 1);
+				for (unsigned int col = startCol, i = 0; i < length && goodPart; i++, col++)
 				{
 					if (grid[row][col] != SquareType::FREE_SQUARE)
 						goodPart = false;
 				}
 
-				//	if the wall first, add it to the grid and build SlidingPartition object
+				//	If the wall fits, add it to the grid and build SlidingPartition object
 				if (goodPart)
 				{
 					SlidingPartition part;
 					part.isVertical = false;
-					for (unsigned int col=startCol, i=0; i<length && goodPart; i++, col++)
+					for (unsigned int col = startCol, i = 0; i < length && goodPart; i++, col++)
 					{
 						grid[row][col] = SquareType::HORIZONTAL_PARTITION;
-						GridPosition pos = {row, col};
+						GridPosition pos = {(int)row, (int)col};
 						part.blockList.push_back(pos);
 					}
-
 					partitionList.push_back(part);
 				}
 			}
