@@ -1,4 +1,4 @@
- /*-------------------------------------------------------------------------+
+/*-------------------------------------------------------------------------+
  |	Final Project CSC412 - Spring 2023										|
  |	A graphic front end for a box-pushing simulation.						|
  |																			|
@@ -46,10 +46,10 @@ extern int numLiveThreads;
 extern int robotSleepTime;
 //
 //	As explained in main.cpp, these will have to change from
-extern int robotLoc[][2];
-extern int boxLoc[][2];
-extern int doorAssign[];
-extern int doorLoc[][2];
+extern int (*robotLocArr)[2];
+extern int (*boxLocArr)[2];
+extern int* doorAssignArr;
+extern int (*doorLocArr)[2];
 //	to
 //extern int** robotLoc;
 //extern int** boxLoc;
@@ -129,83 +129,83 @@ float** doorColor;
 //	to make sure that access to critical section is properly synchronized
 //---------------------------------------------------------------------------
 
-void displayGridPane(void)
-{
-	// single-threaded version
-//	for (all robots)
-//	{
-//		execute one move
-//	}
-	
-	//	This is OpenGL/glut magic.  Do not touch
-	//---------------------------------------------
-	glutSetWindow(gSubwindow[GRID_PANE]);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
-	// move to top of the pane
-	glTranslatef(0.f, GRID_PANE_WIDTH, 0.f);
-	// flip the vertiucal axis pointing down, in regular "grid" orientation
-	glScalef(1.f, -1.f, 1.f);
+	// void displayGridPane(void)
+	// {
+	// 	// single-threaded version
+	// //	for (all robots)
+	// //	{
+	// //		execute one move
+	// //	}
+		
+	// 	//	This is OpenGL/glut magic.  Do not touch
+	// 	//---------------------------------------------
+	// 	glutSetWindow(gSubwindow[GRID_PANE]);
+	// 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	// 	glMatrixMode(GL_MODELVIEW);
+	// 	glLoadIdentity();
+	// 	// move to top of the pane
+	// 	glTranslatef(0.f, GRID_PANE_WIDTH, 0.f);
+	// 	// flip the vertiucal axis pointing down, in regular "grid" orientation
+	// 	glScalef(1.f, -1.f, 1.f);
 
-	for (int i=0; i<numBoxes; i++)
-	{
-		//	here I would test if the robot thread is still live
-		drawRobotAndBox(i, robotLoc[i][0], robotLoc[i][1], boxLoc[i][0], boxLoc[i][1], doorAssign[i]);
-	}
+	// 	for (int i=0; i<numBoxes; i++)
+	// 	{
+	// 		//	here I would test if the robot thread is still live
+	// 		drawRobotAndBox(i, robotLoc[i][0], robotLoc[i][1], boxLoc[i][0], boxLoc[i][1], doorAssign[i]);
+	// 	}
 
-	for (int i=0; i<numDoors; i++)
-	{
-		//	here I would test if the robot thread is still alive
-		drawDoor(i, doorLoc[i][0], doorLoc[i][1]);
-	}
+	// 	for (int i=0; i<numDoors; i++)
+	// 	{
+	// 		//	here I would test if the robot thread is still alive
+	// 		drawDoor(i, doorLoc[i][0], doorLoc[i][1]);
+	// 	}
 
-	//	This call does nothing important. It only draws lines
-	//	There is nothing to synchronize here
-	drawGrid();
+	// 	//	This call does nothing important. It only draws lines
+	// 	//	There is nothing to synchronize here
+	// 	drawGrid();
 
-	//	Enable when you have a grid of mutex locks
-	//drawMutexGrid();
-	
-	//	Enable this if you do the EC
-	//drawPartitions();
-	
-	//	This is OpenGL/glut magic.  Do not touch
-	glutSwapBuffers();	
-	glutSetWindow(gMainWindow);
-}
+	// 	//	Enable when you have a grid of mutex locks
+	// 	//drawMutexGrid();
+		
+	// 	//	Enable this if you do the EC
+	// 	//drawPartitions();
+		
+	// 	//	This is OpenGL/glut magic.  Do not touch
+	// 	glutSwapBuffers();	
+	// 	glutSetWindow(gMainWindow);
+	// }
 
-void displayStatePane(void)
-{
-	//	This is OpenGL/glut magic.  Do not touch
-	glutSetWindow(gSubwindow[STATE_PANE]);
-	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-	glMatrixMode(GL_MODELVIEW);
-	glLoadIdentity();
+	// void displayStatePane(void)
+	// {
+	// 	//	This is OpenGL/glut magic.  Do not touch
+	// 	glutSetWindow(gSubwindow[STATE_PANE]);
+	// 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	// 	glMatrixMode(GL_MODELVIEW);
+	// 	glLoadIdentity();
 
-	//	Here I hard-code a few messages that I want to see displayed
-	//	in my state pane.  The number of live robot threads will
-	//	always get displayed.  No need to pass a message about it.
-	int numMessages = 3;
-	snprintf(message[0], 30, "We have %d doors", numDoors);
-	snprintf(message[1], 30, "I like cheese");
-	snprintf(message[2], 30, "System time is %ld", time(NULL));
-	
-	//---------------------------------------------------------
-	//	This is the call that makes OpenGL render information
-	//	about the state of the simulation.
-	//
-	//	You *must* synchronize this call.
-	//
-	//---------------------------------------------------------
-	drawState(numMessages, message);
-	
-	
-	//	This is OpenGL/glut magic.  Do not touch
-	glutSwapBuffers();
-	
-	glutSetWindow(gMainWindow);
-}
+	// 	//	Here I hard-code a few messages that I want to see displayed
+	// 	//	in my state pane.  The number of live robot threads will
+	// 	//	always get displayed.  No need to pass a message about it.
+	// 	int numMessages = 3;
+	// 	snprintf(message[0], 30, "We have %d doors", numDoors);
+	// 	snprintf(message[1], 30, "I like cheese");
+	// 	snprintf(message[2], 30, "System time is %ld", time(NULL));
+		
+	// 	//---------------------------------------------------------
+	// 	//	This is the call that makes OpenGL render information
+	// 	//	about the state of the simulation.
+	// 	//
+	// 	//	You *must* synchronize this call.
+	// 	//
+	// 	//---------------------------------------------------------
+	// 	drawState(numMessages, message);
+		
+		
+	// 	//	This is OpenGL/glut magic.  Do not touch
+	// 	glutSwapBuffers();
+		
+	// 	glutSetWindow(gMainWindow);
+	// }
 
 //	This is the function that does the actual grid drawing
 void drawGrid(void)
