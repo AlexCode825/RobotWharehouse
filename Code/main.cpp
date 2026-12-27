@@ -100,9 +100,12 @@ int (*boxLocArr)[2]   = nullptr;
 int* doorAssignArr    = nullptr;
 int (*doorLocArr)[2]  = nullptr;
 
-//	Output file synchronization (V1: only the output file needs a mutex)
+//	Output file mutex -- protects writes to the output file (all versions)
 mutex fileMutex;
 ofstream outFile;
+
+//	V2: one global grid mutex -- only one robot can check/move at a time
+mutex gridLock;
 
 //	Robot threads
 vector<thread> robotThreads;
@@ -193,9 +196,23 @@ static string dirStr(Direction d)
 //=================================================================
 #endif
 
+//	V2: try to claim a square for movement.
+//	Locks the global gridLock, checks if the square is FREE, marks it ROBOT if so.
+//	Returns true on success, false if occupied (caller should retry).
+static bool acquireSquare(int row, int col)
+{
+	lock_guard<mutex> lk(gridLock);
+	if (grid[row][col] == SquareType::FREE_SQUARE)
+	{
+		grid[row][col] = SquareType::ROBOT;
+		return true;
+	}
+	return false;
+}
+
 //	Each robot runs this function in its own thread.
-//	V1: robots plan their path ignoring other robots and boxes (no grid locking).
-//	The only mutex used in V1 is fileMutex to protect writes to the output file.
+//	V2: uses gridLock (one global mutex) to protect grid square access.
+//	fileMutex protects writes to the output file.
 void robotFunc(int id)
 {
 	//	--------------------------------------------------------------
@@ -283,7 +300,21 @@ void robotFunc(int id)
 			Direction dir = (dirC=='N') ? NORTH : (dirC=='S') ? SOUTH :
 			                (dirC=='E') ? EAST  : WEST;
 			auto [dr, dc] = pushDelta(dir);
-			curRobRow += dr;  curRobCol += dc;
+			int nextRow = curRobRow + dr;
+			int nextCol = curRobCol + dc;
+
+			//	V2: busy-wait until the target square is free
+			while (!acquireSquare(nextRow, nextCol))
+				this_thread::sleep_for(chrono::microseconds(robotSleepTime));
+
+			//	Release the square we are leaving
+			{
+				lock_guard<mutex> lk(gridLock);
+				grid[curRobRow][curRobCol] = SquareType::FREE_SQUARE;
+			}
+
+			curRobRow = nextRow;
+			curRobCol = nextCol;
 
 			//	Update shared location arrays for the renderer
 			robotLocArr[id][0] = curRobRow;
@@ -295,8 +326,25 @@ void robotFunc(int id)
 			Direction dir = (dirC=='N') ? NORTH : (dirC=='S') ? SOUTH :
 			                (dirC=='E') ? EAST  : WEST;
 			auto [dr, dc] = pushDelta(dir);
-			curRobRow += dr;  curRobCol += dc;
-			curBoxRow += dr;  curBoxCol += dc;
+			int nextRobRow = curRobRow + dr;
+			int nextRobCol = curRobCol + dc;
+			int nextBoxRow = curBoxRow + dr;
+			int nextBoxCol = curBoxCol + dc;
+
+			//	V2: busy-wait until the box's target square is free
+			while (!acquireSquare(nextBoxRow, nextBoxCol))
+				this_thread::sleep_for(chrono::microseconds(robotSleepTime));
+
+			//	Release the old robot square; box square becomes robot square
+			{
+				lock_guard<mutex> lk(gridLock);
+				grid[curRobRow][curRobCol] = SquareType::FREE_SQUARE;
+				grid[curBoxRow][curBoxCol] = SquareType::ROBOT;  // robot moves here
+				grid[nextBoxRow][nextBoxCol] = SquareType::BOX;
+			}
+
+			curRobRow = nextRobRow;  curRobCol = nextRobCol;
+			curBoxRow = nextBoxRow;  curBoxCol = nextBoxCol;
 
 			//	Update shared location arrays for the renderer
 			robotLocArr[id][0] = curRobRow;
