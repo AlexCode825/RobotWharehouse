@@ -16,6 +16,8 @@
  +-------------------------------------------------------------------------*/
 
 #include <vector>
+#include <atomic>
+#include <limits>
 #include <iostream>
 #include <cstring>
 #include <cstdlib>
@@ -41,26 +43,8 @@ extern int numRows;
 extern int numCols;
 extern int numBoxes;
 extern int numDoors;
-extern char** message;
-extern int numLiveThreads;
-extern int robotSleepTime;
-//
-//	As explained in main.cpp, these will have to change from
-extern int (*robotLocArr)[2];
-extern int (*boxLocArr)[2];
-extern int* doorAssignArr;
-extern int (*doorLocArr)[2];
-//	to
-//extern int** robotLoc;
-//extern int** boxLoc;
-//extern int** doorAssign;
-//extern int** doorLoc;
-//	Or with a bit of retooling
-//extern vector<int> doorAssign;
-//extern vector<GridPosition> robotLoc;
-//extern vector<GridPosition> boxLoc;
-//extern vector<GridPosition> doorLoc;
-
+extern atomic<int> numLiveThreads;
+extern atomic<int> robotSleepTime;
 extern vector<SlidingPartition> partitionList;
 
 #if 0
@@ -513,7 +497,7 @@ void drawState(int numMessages, char** message)
 
 	//	display info about number of live threads
 	char infoStr[256];
-	snprintf(infoStr, 30, "Live Threads: %d", numLiveThreads);
+	snprintf(infoStr, sizeof infoStr, "Live Threads: %d", numLiveThreads.load());
 	displayTextualInfo(infoStr, LEFT_MARGIN, 7*STATE_PANE_HEIGHT/8, LARGE_FONT_SIZE);
 }
 
@@ -657,21 +641,17 @@ void myKeyboard(unsigned char c, int x, int y)
 //------------------------------------------------------------------------
 void speedupRobots(void)
 {
-	//	decrease sleep time by 20%, but don't get too small
-	int newSleepTime = (8 * robotSleepTime) / 10;
-	
-	if (newSleepTime > MIN_SLEEP_TIME)
-	{
-		robotSleepTime = newSleepTime;
-	}
+	// Only the GLUT thread writes robotSleepTime. The robots just read it.
+	const int newSleepTime = static_cast<int>(8LL * robotSleepTime / 10);
+	robotSleepTime = newSleepTime < MIN_SLEEP_TIME ? MIN_SLEEP_TIME : newSleepTime;
 }
 
 void slowdownRobots(void)
 {
-	//	increase sleep time by 20%
-	robotSleepTime = (12 * robotSleepTime) / 10;
+	const long long newSleepTime = 12LL * robotSleepTime / 10;
+	if (newSleepTime <= numeric_limits<int>::max())
+		robotSleepTime = static_cast<int>(newSleepTime);
 }
-
 
 void myTimerFunc(int val)
 {
